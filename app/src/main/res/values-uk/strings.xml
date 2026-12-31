@@ -7,6 +7,8 @@
     <string name="pick_video">Вибрати відео або GIF</string>
     <string name="no_video_selected">Відео або GIF не вибрано</string>
     <string name="set_wallpaper">Встановити як шпалери</string>
+    <string name="update_wallpaper">Оновити шпалери</string>
+    <string name="wallpaper_updated">Шпалери оновлено</string>
     <string name="select_video_first">Спочатку виберіть відео або GIF</string>
     <string name="error_live_wallpaper_unavailable">Цей пристрій не підтримує живі шпалери</string>
     <string name="error_file_permission">Не вдалося отримати постійний доступ до файлу</string>

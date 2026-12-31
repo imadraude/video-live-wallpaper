@@ -10,8 +10,6 @@ import android.content.SharedPreferences
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -41,18 +39,18 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 
 /**
- * Lets the user pick a video, preview it, and set it as a live wallpaper
- * via the system's live-wallpaper picker. Exposes playback speed and
- * crop-mode controls, both applied live to the preview and persisted for
- * [VideoWallpaperService] to read. Live wallpapers apply to both home and
- * lock screen simultaneously — Android does not support independent
- * live wallpapers per surface.
+ * Lets the user pick a video, preview and adjust it, and apply the result to
+ * [VideoWallpaperService] only when tapping the Set/Update Wallpaper button.
+ * Live wallpapers apply to both home and lock screen simultaneously — Android
+ * does not support independent live wallpapers per surface.
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: SharedPreferences
+    private lateinit var appliedConfig: WallpaperConfig
     private var selectedVideoUri: Uri? = null
+    private var selectedIsGif = false
 
     // GIFs have their own decoder; videos use the same Media3 engine family as wallpapers.
     private lateinit var gifPreview: GifPreview
@@ -65,6 +63,8 @@ class MainActivity : AppCompatActivity() {
     private var currentScalingMode: Int = VideoWallpaperService.Companion.DEFAULT_SCALING_MODE
     private var currentCropOffsetX: Float = CropPosition.DEFAULT_OFFSET
     private var currentCropOffsetY: Float = CropPosition.DEFAULT_OFFSET
+    private var currentRenderMode: Int = VideoWallpaperService.DEFAULT_RENDER_MODE
+    private var currentPlaybackEngine: Int = VideoWallpaperService.DEFAULT_PLAYBACK_ENGINE
     private var previewMediaWidth: Int = 0
     private var previewMediaHeight: Int = 0
     private var currentPreviewLayout: CropPosition.PreviewLayout? = null
@@ -75,14 +75,6 @@ class MainActivity : AppCompatActivity() {
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var touchSlop = 0
-
-    // Debounce handler — delays writing speed to prefs until 500ms after the
-    // user lifts their finger, so rapid slider adjustments don't each trigger
-    // a wallpaper service re-prepare.
-    private val speedDebounceHandler = Handler(Looper.getMainLooper())
-    private val speedDebounceRunnable = Runnable {
-        prefs.edit().putFloat(VideoWallpaperService.Companion.PREF_PLAYBACK_SPEED, currentSpeed).apply()
-    }
 
     private val pickVideoLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -105,27 +97,194 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        currentSpeed = prefs.getFloat(VideoWallpaperService.Companion.PREF_PLAYBACK_SPEED, VideoWallpaperService.Companion.DEFAULT_SPEED)
-        currentScalingMode = prefs.getInt(VideoWallpaperService.Companion.PREF_SCALING_MODE, VideoWallpaperService.Companion.DEFAULT_SCALING_MODE)
-        currentCropOffsetX = CropPosition.clampOffset(
-            prefs.getFloat(VideoWallpaperService.PREF_CROP_OFFSET_X, CropPosition.DEFAULT_OFFSET)
-        )
-        currentCropOffsetY = CropPosition.clampOffset(
-            prefs.getFloat(VideoWallpaperService.PREF_CROP_OFFSET_Y, CropPosition.DEFAULT_OFFSET)
-        )
+        appliedConfig = readAppliedConfig()
+        val restoredDraft = restoreDraftFromState(savedInstanceState)
+        if (!restoredDraft) {
+            loadDraftFromConfig(appliedConfig)
+        }
 
         setupCropControl()
         setupPreviewDrag()
         binding.advancedToggle.setOnClickListener { showAdvancedSettings() }
-        restoreSelection()
+        if (restoredDraft) {
+            selectedVideoUri?.let { showPreview(it) }
+        } else {
+            restoreSelection()
+        }
+        updateApplyButton()
 
         binding.pickButton.setOnClickListener {
             pickVideoLauncher.launch(arrayOf("video/*", "image/gif"))
         }
 
         binding.setWallpaperButton.setOnClickListener {
-            launchLiveWallpaperPicker()
+            onApplyWallpaperClicked()
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_VIDEO_URI, selectedVideoUri?.toString())
+        outState.putBoolean(STATE_IS_GIF, selectedIsGif)
+        outState.putFloat(STATE_SPEED, currentSpeed)
+        outState.putInt(STATE_SCALING_MODE, currentScalingMode)
+        outState.putFloat(STATE_CROP_OFFSET_X, currentCropOffsetX)
+        outState.putFloat(STATE_CROP_OFFSET_Y, currentCropOffsetY)
+        outState.putInt(STATE_RENDER_MODE, currentRenderMode)
+        outState.putInt(STATE_PLAYBACK_ENGINE, currentPlaybackEngine)
+    }
+
+    private fun readAppliedConfig(): WallpaperConfig = WallpaperConfig(
+        videoUri = prefs.getString(VideoWallpaperService.PREF_VIDEO_URI, null)?.takeIf { it.isNotBlank() },
+        isGif = prefs.getBoolean(VideoWallpaperService.PREF_SOURCE_IS_GIF, false),
+        speed = prefs.getFloat(VideoWallpaperService.PREF_PLAYBACK_SPEED, VideoWallpaperService.DEFAULT_SPEED),
+        scalingMode = prefs.getInt(VideoWallpaperService.PREF_SCALING_MODE, VideoWallpaperService.DEFAULT_SCALING_MODE),
+        cropOffsetX = CropPosition.clampOffset(
+            prefs.getFloat(VideoWallpaperService.PREF_CROP_OFFSET_X, CropPosition.DEFAULT_OFFSET)
+        ),
+        cropOffsetY = CropPosition.clampOffset(
+            prefs.getFloat(VideoWallpaperService.PREF_CROP_OFFSET_Y, CropPosition.DEFAULT_OFFSET)
+        ),
+        renderMode = prefs.getInt(VideoWallpaperService.PREF_RENDER_MODE, VideoWallpaperService.DEFAULT_RENDER_MODE),
+        playbackEngine = PlaybackEnginePolicy.resolve(
+            prefs.getInt(VideoWallpaperService.PREF_PLAYBACK_ENGINE, VideoWallpaperService.DEFAULT_PLAYBACK_ENGINE)
+        )
+    )
+
+    private fun currentDraftConfig(): WallpaperConfig = WallpaperConfig(
+        videoUri = selectedVideoUri?.toString(),
+        isGif = selectedIsGif,
+        speed = currentSpeed,
+        scalingMode = currentScalingMode,
+        cropOffsetX = CropPosition.clampOffset(currentCropOffsetX),
+        cropOffsetY = CropPosition.clampOffset(currentCropOffsetY),
+        renderMode = currentRenderMode,
+        playbackEngine = currentPlaybackEngine
+    )
+
+    private fun loadDraftFromConfig(config: WallpaperConfig) {
+        selectedVideoUri = config.videoUri?.let {
+            try { Uri.parse(it) } catch (e: Exception) { null }
+        }
+        selectedIsGif = config.isGif
+        currentSpeed = config.speed
+        currentScalingMode = config.scalingMode
+        currentCropOffsetX = config.cropOffsetX
+        currentCropOffsetY = config.cropOffsetY
+        currentRenderMode = config.renderMode
+        currentPlaybackEngine = config.playbackEngine
+    }
+
+    private fun restoreDraftFromState(savedInstanceState: Bundle?): Boolean {
+        if (savedInstanceState == null || !savedInstanceState.containsKey(STATE_SCALING_MODE)) {
+            return false
+        }
+        val uriString = savedInstanceState.getString(STATE_VIDEO_URI)
+        val uri = uriString?.let {
+            try { Uri.parse(it) } catch (e: Exception) { null }
+        }
+        if (uri != null && !hasPersistedReadPermission(uri)) {
+            return false
+        }
+        selectedVideoUri = uri
+        selectedIsGif = savedInstanceState.getBoolean(STATE_IS_GIF, appliedConfig.isGif)
+        currentSpeed = savedInstanceState.getFloat(STATE_SPEED, appliedConfig.speed)
+        currentScalingMode = savedInstanceState.getInt(STATE_SCALING_MODE, appliedConfig.scalingMode)
+        currentCropOffsetX = CropPosition.clampOffset(
+            savedInstanceState.getFloat(STATE_CROP_OFFSET_X, appliedConfig.cropOffsetX)
+        )
+        currentCropOffsetY = CropPosition.clampOffset(
+            savedInstanceState.getFloat(STATE_CROP_OFFSET_Y, appliedConfig.cropOffsetY)
+        )
+        currentRenderMode = savedInstanceState.getInt(STATE_RENDER_MODE, appliedConfig.renderMode)
+        currentPlaybackEngine = PlaybackEnginePolicy.resolve(
+            savedInstanceState.getInt(STATE_PLAYBACK_ENGINE, appliedConfig.playbackEngine)
+        )
+        return true
+    }
+
+    private fun hasPersistedReadPermission(uri: Uri): Boolean =
+        contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+
+    private fun hasUnappliedChanges(): Boolean =
+        currentDraftConfig().hasChangesComparedTo(appliedConfig)
+
+    private fun isOurWallpaperActive(): Boolean = try {
+        val info = WallpaperManager.getInstance(this).wallpaperInfo ?: return false
+        info.packageName == packageName &&
+            info.serviceName == VideoWallpaperService::class.java.name
+    } catch (e: Exception) {
+        false
+    }
+
+    private fun updateApplyButton() {
+        val showUpdate = WallpaperConfig.resolveApplyAction(
+            isOurWallpaperActive = isOurWallpaperActive(),
+            hasUnappliedChanges = hasUnappliedChanges()
+        ) == WallpaperConfig.Companion.ApplyAction.UPDATE_ACTIVE_WALLPAPER
+        binding.setWallpaperButton.setText(
+            if (showUpdate) R.string.update_wallpaper else R.string.set_wallpaper
+        )
+    }
+
+    private fun applyDraftToPrefs() {
+        val draft = currentDraftConfig()
+        val uriString = draft.videoUri ?: return
+        val editor = prefs.edit()
+        var changed = false
+
+        if (draft.videoUri != appliedConfig.videoUri) {
+            editor.putString(VideoWallpaperService.PREF_VIDEO_URI, uriString)
+            changed = true
+        }
+        if (draft.isGif != appliedConfig.isGif || draft.videoUri != appliedConfig.videoUri) {
+            editor.putBoolean(VideoWallpaperService.PREF_SOURCE_IS_GIF, draft.isGif)
+            changed = true
+        }
+        if (draft.speed != appliedConfig.speed) {
+            editor.putFloat(VideoWallpaperService.PREF_PLAYBACK_SPEED, draft.speed)
+            changed = true
+        }
+        if (draft.scalingMode != appliedConfig.scalingMode) {
+            editor.putInt(VideoWallpaperService.PREF_SCALING_MODE, draft.scalingMode)
+            changed = true
+        }
+        if (draft.cropOffsetX != appliedConfig.cropOffsetX) {
+            editor.putFloat(VideoWallpaperService.PREF_CROP_OFFSET_X, draft.cropOffsetX)
+            changed = true
+        }
+        if (draft.cropOffsetY != appliedConfig.cropOffsetY) {
+            editor.putFloat(VideoWallpaperService.PREF_CROP_OFFSET_Y, draft.cropOffsetY)
+            changed = true
+        }
+        if (draft.renderMode != appliedConfig.renderMode) {
+            editor.putInt(VideoWallpaperService.PREF_RENDER_MODE, draft.renderMode)
+            changed = true
+        }
+        if (draft.playbackEngine != appliedConfig.playbackEngine) {
+            editor.putInt(VideoWallpaperService.PREF_PLAYBACK_ENGINE, draft.playbackEngine)
+            changed = true
+        }
+        if (!draft.isGif && previewMediaWidth > 0 && previewMediaHeight > 0) {
+            val storedAspectUri = prefs.getString(VideoWallpaperService.PREF_SOURCE_ASPECT_URI, null)
+            val storedAspectWidth = prefs.getInt(VideoWallpaperService.PREF_SOURCE_ASPECT_WIDTH, 0)
+            val storedAspectHeight = prefs.getInt(VideoWallpaperService.PREF_SOURCE_ASPECT_HEIGHT, 0)
+            if (storedAspectUri != uriString ||
+                storedAspectWidth != previewMediaWidth ||
+                storedAspectHeight != previewMediaHeight
+            ) {
+                editor
+                    .putString(VideoWallpaperService.PREF_SOURCE_ASPECT_URI, uriString)
+                    .putInt(VideoWallpaperService.PREF_SOURCE_ASPECT_WIDTH, previewMediaWidth)
+                    .putInt(VideoWallpaperService.PREF_SOURCE_ASPECT_HEIGHT, previewMediaHeight)
+                changed = true
+            }
+        }
+
+        if (changed) {
+            editor.apply()
+        }
+        appliedConfig = draft
     }
 
     /**
@@ -158,20 +317,6 @@ class MainActivity : AppCompatActivity() {
         setupSpeedControl(controls)
         setupRenderModeControl(controls)
         setupPlaybackEngineControl(controls)
-        sheet.setOnDismissListener {
-            // Persist a pending speed change, but don't trigger a wallpaper
-            // re-prepare when somebody merely opens and closes settings.
-            speedDebounceHandler.removeCallbacks(speedDebounceRunnable)
-            val storedSpeed = prefs.getFloat(
-                VideoWallpaperService.PREF_PLAYBACK_SPEED,
-                VideoWallpaperService.DEFAULT_SPEED
-            )
-            if (storedSpeed != currentSpeed) {
-                prefs.edit()
-                    .putFloat(VideoWallpaperService.PREF_PLAYBACK_SPEED, currentSpeed)
-                    .apply()
-            }
-        }
         sheet.show()
     }
 
@@ -232,19 +377,11 @@ class MainActivity : AppCompatActivity() {
                     currentSpeed = speed
                     applySpeedToPreview(speed)
                     gifPreview.setSpeed(speed)
+                    updateApplyButton()
                 }
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {
-                // Cancel any pending debounced write when the user starts
-                // dragging again before the delay has elapsed.
-                speedDebounceHandler.removeCallbacks(speedDebounceRunnable)
-            }
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                // Write to prefs 500ms after finger lifts — giving the user
-                // time to make a second adjustment before the wallpaper
-                // service does an expensive re-prepare.
-                speedDebounceHandler.postDelayed(speedDebounceRunnable, 500L)
-            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
         })
     }
 
@@ -274,10 +411,8 @@ class MainActivity : AppCompatActivity() {
             } else {
                 MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
             }
-            prefs.edit().putInt(VideoWallpaperService.Companion.PREF_SCALING_MODE, currentScalingMode).apply()
             applyCropToPreview()
-            // PlayerView applies Fit/Fill immediately; the preference also
-            // tells the wallpaper engine how to crop its own output.
+            updateApplyButton()
         }
 
         binding.resetCropPositionButton.setOnClickListener {
@@ -288,15 +423,8 @@ class MainActivity : AppCompatActivity() {
     private fun resetCropPosition() {
         currentCropOffsetX = CropPosition.DEFAULT_OFFSET
         currentCropOffsetY = CropPosition.DEFAULT_OFFSET
-        persistCropOffset()
         applyCropToPreview()
-    }
-
-    private fun persistCropOffset() {
-        prefs.edit()
-            .putFloat(VideoWallpaperService.PREF_CROP_OFFSET_X, currentCropOffsetX)
-            .putFloat(VideoWallpaperService.PREF_CROP_OFFSET_Y, currentCropOffsetY)
-            .apply()
+        updateApplyButton()
     }
 
     private fun setupPreviewDrag() {
@@ -320,8 +448,8 @@ class MainActivity : AppCompatActivity() {
                         if (isDragging) {
                             isDragging = false
                             view.parent?.requestDisallowInterceptTouchEvent(false)
-                            persistCropOffset()
                             updateCropPositionUi()
+                            updateApplyButton()
                         }
                         return@setOnTouchListener false
                     }
@@ -361,8 +489,8 @@ class MainActivity : AppCompatActivity() {
                     isDragging = false
                     view.parent?.requestDisallowInterceptTouchEvent(false)
                     if (wasDragging) {
-                        persistCropOffset()
                         updateCropPositionUi()
+                        updateApplyButton()
                     } else if (event.actionMasked == MotionEvent.ACTION_UP) {
                         view.performClick()
                     }
@@ -389,12 +517,8 @@ class MainActivity : AppCompatActivity() {
     // --- Video rendering mode -------------------------------------------
 
     private fun setupRenderModeControl(controls: DialogAdvancedSettingsBinding) {
-        val saved = prefs.getInt(
-            VideoWallpaperService.PREF_RENDER_MODE,
-            VideoWallpaperService.DEFAULT_RENDER_MODE
-        )
         controls.renderModeToggleGroup.check(
-            if (saved == VideoWallpaperService.RENDER_MODE_EFFICIENT) {
+            if (currentRenderMode == VideoWallpaperService.RENDER_MODE_EFFICIENT) {
                 controls.renderEfficientButton.id
             } else {
                 controls.renderCompatibleButton.id
@@ -403,26 +527,20 @@ class MainActivity : AppCompatActivity() {
 
         controls.renderModeToggleGroup.addOnButtonCheckedListener { _, checkedId, checked ->
             if (!checked) return@addOnButtonCheckedListener
-            val newMode = if (checkedId == controls.renderEfficientButton.id) {
+            currentRenderMode = if (checkedId == controls.renderEfficientButton.id) {
                 VideoWallpaperService.RENDER_MODE_EFFICIENT
             } else {
                 VideoWallpaperService.RENDER_MODE_COMPATIBLE
             }
-            prefs.edit().putInt(VideoWallpaperService.PREF_RENDER_MODE, newMode).apply()
+            updateApplyButton()
         }
     }
 
     // --- Video playback engine --------------------------------------------
 
     private fun setupPlaybackEngineControl(controls: DialogAdvancedSettingsBinding) {
-        val initial = PlaybackEnginePolicy.resolve(
-            prefs.getInt(
-                VideoWallpaperService.PREF_PLAYBACK_ENGINE,
-                VideoWallpaperService.DEFAULT_PLAYBACK_ENGINE
-            )
-        )
         controls.playbackEngineToggleGroup.check(
-            if (initial == VideoWallpaperService.PLAYBACK_ENGINE_MEDIA3) {
+            if (currentPlaybackEngine == VideoWallpaperService.PLAYBACK_ENGINE_MEDIA3) {
                 controls.playbackMedia3Button.id
             } else {
                 controls.playbackSystemButton.id
@@ -430,40 +548,30 @@ class MainActivity : AppCompatActivity() {
         )
         controls.playbackEngineToggleGroup.addOnButtonCheckedListener { _, id, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
-            val engine = if (id == controls.playbackMedia3Button.id) {
+            currentPlaybackEngine = if (id == controls.playbackMedia3Button.id) {
                 VideoWallpaperService.PLAYBACK_ENGINE_MEDIA3
-            } else VideoWallpaperService.PLAYBACK_ENGINE_SYSTEM
-            prefs.edit().putInt(VideoWallpaperService.PREF_PLAYBACK_ENGINE, engine).apply()
+            } else {
+                VideoWallpaperService.PLAYBACK_ENGINE_SYSTEM
+            }
+            updateApplyButton()
         }
     }
 
     // --- Video selection -------------------------------------------------
 
     private fun restoreSelection() {
-        val saved = prefs.getString(VideoWallpaperService.Companion.PREF_VIDEO_URI, null)
-        if (saved.isNullOrBlank()) return
-
-        val uri = try {
-            Uri.parse(saved)
-        } catch (e: Exception) {
-            // Stored value was somehow malformed — treat as no selection
-            // rather than crashing on launch.
-            null
-        } ?: return
-
+        val uri = selectedVideoUri ?: return
         // Confirm we still hold permission; if not, treat as no selection.
-        val stillGranted = contentResolver.persistedUriPermissions.any {
-            it.uri == uri && it.isReadPermission
-        }
-        if (stillGranted) {
-            selectedVideoUri = uri
+        if (hasPersistedReadPermission(uri)) {
             showPreview(uri)
+        } else {
+            selectedVideoUri = null
         }
     }
 
     private fun onVideoPicked(uri: Uri) {
-        // Persist permission so the wallpaper service can still read this file
-        // after the picker activity closes, and across device reboots.
+        // Persist permission so both the preview and (once applied) the
+        // wallpaper service can read this file across restarts and reboots.
         try {
             contentResolver.takePersistableUriPermission(
                 uri,
@@ -475,24 +583,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (GifFiles.looksLikeGif(contentResolver, uri)) {
-            // Validate before committing, so a damaged or oversized GIF never
-            // replaces a working selection.
-            loadGifPreview(uri, persistSelection = true)
+            // Validate before updating the draft, so a damaged or oversized GIF
+            // never replaces a working selection.
+            loadGifPreview(uri, isNewPick = true)
             return
         }
 
         selectedVideoUri = uri
+        selectedIsGif = false
         currentCropOffsetX = CropPosition.DEFAULT_OFFSET
         currentCropOffsetY = CropPosition.DEFAULT_OFFSET
         previewMediaWidth = 0
         previewMediaHeight = 0
-        prefs.edit()
-            .putBoolean(VideoWallpaperService.PREF_SOURCE_IS_GIF, false)
-            .putString(VideoWallpaperService.Companion.PREF_VIDEO_URI, uri.toString())
-            .putFloat(VideoWallpaperService.PREF_CROP_OFFSET_X, currentCropOffsetX)
-            .putFloat(VideoWallpaperService.PREF_CROP_OFFSET_Y, currentCropOffsetY)
-            .apply()
         showPreview(uri)
+        updateApplyButton()
     }
 
     // --- Video & GIF preview crop -----------------------------------------
@@ -635,20 +739,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Loads [uri] as a GIF in the background. On success it becomes the
-     * selection (saved to prefs only when [persistSelection] is true, i.e.
-     * the user just picked it) and the preview switches to the GIF. On
-     * failure the previous selection and preview are left alone.
+     * Loads [uri] as a GIF in the background. On success it updates the in-app
+     * draft (resetting crop offset when [isNewPick] is true) without writing to
+     * SharedPreferences; changes reach the wallpaper only when the user taps
+     * Set/Update Wallpaper. On failure the previous draft and preview stay intact.
      */
-    private fun loadGifPreview(uri: Uri, persistSelection: Boolean) {
+    private fun loadGifPreview(uri: Uri, isNewPick: Boolean) {
         showPreviewLoading()
         gifPreview.load(contentResolver, uri) { ok ->
             if (!ok) {
-                if (persistSelection) {
+                if (isNewPick) {
                     Toast.makeText(this, getString(R.string.error_gif_unusable), Toast.LENGTH_LONG).show()
                     // Give back the permission we took for a file we won't use,
-                    // unless it is the file already selected.
-                    if (uri != selectedVideoUri) {
+                    // unless it is still referenced by the draft or active wallpaper.
+                    if (uri != selectedVideoUri && uri.toString() != appliedConfig.videoUri) {
                         try {
                             contentResolver.releasePersistableUriPermission(
                                 uri,
@@ -662,8 +766,8 @@ class MainActivity : AppCompatActivity() {
                     // Restoring a saved selection that no longer loads: treat as no selection.
                     selectedVideoUri = null
                 }
-                if (persistSelection && selectedVideoUri != null && selectedVideoUri != uri) {
-                    // A failed new GIF must not destroy the previously selected wallpaper.
+                if (isNewPick && selectedVideoUri != null && selectedVideoUri != uri) {
+                    // A failed new GIF must not destroy the previously selected preview.
                     showPreview(selectedVideoUri!!)
                 } else {
                     showPreviewError()
@@ -672,15 +776,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             selectedVideoUri = uri
-            if (persistSelection) {
+            selectedIsGif = true
+            if (isNewPick) {
                 currentCropOffsetX = CropPosition.DEFAULT_OFFSET
                 currentCropOffsetY = CropPosition.DEFAULT_OFFSET
-                prefs.edit()
-                    .putBoolean(VideoWallpaperService.PREF_SOURCE_IS_GIF, true)
-                    .putString(VideoWallpaperService.Companion.PREF_VIDEO_URI, uri.toString())
-                    .putFloat(VideoWallpaperService.PREF_CROP_OFFSET_X, currentCropOffsetX)
-                    .putFloat(VideoWallpaperService.PREF_CROP_OFFSET_Y, currentCropOffsetY)
-                    .apply()
             }
             showingGif = true
             previewMediaWidth = gifPreview.width
@@ -695,13 +794,14 @@ class MainActivity : AppCompatActivity() {
             if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
                 gifPreview.start()
             }
+            updateApplyButton()
             showPreviewReady()
         }
     }
 
     private fun showPreview(uri: Uri) {
         if (GifFiles.looksLikeGif(contentResolver, uri)) {
-            loadGifPreview(uri, persistSelection = false)
+            loadGifPreview(uri, isNewPick = false)
         } else {
             showVideoPreview(uri)
         }
@@ -756,11 +856,6 @@ class MainActivity : AppCompatActivity() {
                     previewMediaWidth = width
                     previewMediaHeight = height
                     applyCropToVideoPreview()
-                    prefs.edit()
-                        .putString(VideoWallpaperService.PREF_SOURCE_ASPECT_URI, uri.toString())
-                        .putInt(VideoWallpaperService.PREF_SOURCE_ASPECT_WIDTH, width)
-                        .putInt(VideoWallpaperService.PREF_SOURCE_ASPECT_HEIGHT, height)
-                        .apply()
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
@@ -780,9 +875,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun launchLiveWallpaperPicker() {
+    private fun onApplyWallpaperClicked() {
         if (selectedVideoUri == null) {
             Toast.makeText(this, getString(R.string.select_video_first), Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val action = WallpaperConfig.resolveApplyAction(
+            isOurWallpaperActive = isOurWallpaperActive(),
+            hasUnappliedChanges = hasUnappliedChanges()
+        )
+        applyDraftToPrefs()
+        updateApplyButton()
+
+        if (action == WallpaperConfig.Companion.ApplyAction.UPDATE_ACTIVE_WALLPAPER) {
+            Toast.makeText(this, getString(R.string.wallpaper_updated), Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -801,6 +908,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        updateApplyButton()
         if (showingGif) {
             gifPreview.start()
         } else {
@@ -810,22 +918,26 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        if (isDragging) {
-            isDragging = false
-            persistCropOffset()
-        }
+        isDragging = false
         gifPreview.pause()
         previewPlayer?.playWhenReady = false
     }
 
     override fun onDestroy() {
-        if (isDragging) {
-            isDragging = false
-            persistCropOffset()
-        }
+        isDragging = false
         gifPreview.release()
         releaseVideoPreview()
-        speedDebounceHandler.removeCallbacks(speedDebounceRunnable)
         super.onDestroy()
+    }
+
+    companion object {
+        private const val STATE_VIDEO_URI = "draft_video_uri"
+        private const val STATE_IS_GIF = "draft_is_gif"
+        private const val STATE_SPEED = "draft_speed"
+        private const val STATE_SCALING_MODE = "draft_scaling_mode"
+        private const val STATE_CROP_OFFSET_X = "draft_crop_offset_x"
+        private const val STATE_CROP_OFFSET_Y = "draft_crop_offset_y"
+        private const val STATE_RENDER_MODE = "draft_render_mode"
+        private const val STATE_PLAYBACK_ENGINE = "draft_playback_engine"
     }
 }
