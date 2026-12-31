@@ -78,7 +78,7 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintTop_toBottomOf="@id/pickButton"
-        app:layout_constraintBottom_toTopOf="@id/cropLabel">
+        app:layout_constraintBottom_toTopOf="@id/resetCropPositionButton">
 
         <FrameLayout
             android:id="@+id/previewFrame"
@@ -102,6 +102,34 @@
                 android:layout_height="match_parent"
                 android:contentDescription="@string/gif_preview_description"
                 android:scaleType="centerCrop"
+                android:visibility="gone" />
+
+            <!-- Transparent touch layer so drag-to-reposition works identically
+                 over both PlayerView and GIF preview without depending on PlayerView's
+                 internal touch handling. -->
+            <View
+                android:id="@+id/previewDragOverlay"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:importantForAccessibility="no" />
+
+            <TextView
+                android:id="@+id/positionHintText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|center_horizontal"
+                android:layout_marginStart="12dp"
+                android:layout_marginEnd="12dp"
+                android:layout_marginBottom="10dp"
+                android:background="@drawable/bg_preview_hint"
+                android:gravity="center"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
+                android:text="@string/crop_position_hint"
+                android:textColor="@color/text_primary"
+                android:textSize="11sp"
                 android:visibility="gone" />
 
             <TextView
@@ -130,11 +158,33 @@
         android:id="@+id/cropLabel"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginBottom="4dp"
+        android:layout_marginEnd="8dp"
         android:text="@string/crop_label"
         android:textColor="@color/text_primary"
         android:textSize="13sp"
         app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toStartOf="@id/resetCropPositionButton"
+        app:layout_constraintTop_toTopOf="@id/resetCropPositionButton"
+        app:layout_constraintBottom_toBottomOf="@id/resetCropPositionButton" />
+
+    <Button
+        android:id="@+id/resetCropPositionButton"
+        style="@style/Widget.Material3.Button.TextButton"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="4dp"
+        android:insetTop="0dp"
+        android:insetBottom="0dp"
+        android:minWidth="0dp"
+        android:minHeight="32dp"
+        android:paddingStart="8dp"
+        android:paddingEnd="8dp"
+        android:paddingTop="2dp"
+        android:paddingBottom="2dp"
+        android:text="@string/crop_reset_position"
+        android:textColor="@color/accent"
+        android:textSize="12sp"
+        android:visibility="invisible"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintBottom_toTopOf="@id/cropToggleGroup" />
 

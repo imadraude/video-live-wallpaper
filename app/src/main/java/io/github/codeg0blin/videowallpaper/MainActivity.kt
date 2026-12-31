@@ -12,10 +12,16 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.SeekBar
 import android.widget.Toast
+import kotlin.math.abs
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.constraintlayout.widget.ConstraintLayout
@@ -57,6 +63,18 @@ class MainActivity : AppCompatActivity() {
     private var previewPlayer: ExoPlayer? = null
     private var currentSpeed: Float = VideoWallpaperService.Companion.DEFAULT_SPEED
     private var currentScalingMode: Int = VideoWallpaperService.Companion.DEFAULT_SCALING_MODE
+    private var currentCropOffsetX: Float = CropPosition.DEFAULT_OFFSET
+    private var currentCropOffsetY: Float = CropPosition.DEFAULT_OFFSET
+    private var previewMediaWidth: Int = 0
+    private var previewMediaHeight: Int = 0
+    private var currentPreviewLayout: CropPosition.PreviewLayout? = null
+    private var previewReady = false
+    private var isDragging = false
+    private var downTouchX = 0f
+    private var downTouchY = 0f
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private var touchSlop = 0
 
     // Debounce handler — delays writing speed to prefs until 500ms after the
     // user lifts their finger, so rapid slider adjustments don't each trigger
@@ -79,17 +97,25 @@ class MainActivity : AppCompatActivity() {
         binding.versionText.text = getString(R.string.version_format, appVersionName())
 
         prefs = PreferenceManager.getDefaultSharedPreferences(this)
+        touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         gifPreview = GifPreview(binding.previewGif)
         binding.previewFrame.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
-                applyCropToVideoPreview()
+                applyCropToPreview()
             }
         }
 
         currentSpeed = prefs.getFloat(VideoWallpaperService.Companion.PREF_PLAYBACK_SPEED, VideoWallpaperService.Companion.DEFAULT_SPEED)
         currentScalingMode = prefs.getInt(VideoWallpaperService.Companion.PREF_SCALING_MODE, VideoWallpaperService.Companion.DEFAULT_SCALING_MODE)
+        currentCropOffsetX = CropPosition.clampOffset(
+            prefs.getFloat(VideoWallpaperService.PREF_CROP_OFFSET_X, CropPosition.DEFAULT_OFFSET)
+        )
+        currentCropOffsetY = CropPosition.clampOffset(
+            prefs.getFloat(VideoWallpaperService.PREF_CROP_OFFSET_Y, CropPosition.DEFAULT_OFFSET)
+        )
 
         setupCropControl()
+        setupPreviewDrag()
         binding.advancedToggle.setOnClickListener { showAdvancedSettings() }
         restoreSelection()
 
@@ -150,22 +176,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showPreviewLoading() {
+        previewReady = false
+        isDragging = false
         binding.previewProgress.visibility = View.VISIBLE
         binding.noVideoText.visibility = View.GONE
         binding.setWallpaperButton.isEnabled = false
+        updateCropPositionUi()
     }
 
     private fun showPreviewReady() {
+        previewReady = true
         binding.previewProgress.visibility = View.GONE
         binding.noVideoText.visibility = View.GONE
         binding.setWallpaperButton.isEnabled = true
+        updateCropPositionUi()
     }
 
     private fun showPreviewError() {
+        previewReady = false
+        isDragging = false
         binding.previewProgress.visibility = View.GONE
         binding.noVideoText.setText(R.string.error_preview_unavailable)
         binding.noVideoText.visibility = View.VISIBLE
         binding.setWallpaperButton.isEnabled = false
+        updateCropPositionUi()
     }
 
     /** The installed app's own versionName, so the on-screen label can't drift from build.gradle.kts. */
@@ -241,11 +275,115 @@ class MainActivity : AppCompatActivity() {
                 MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
             }
             prefs.edit().putInt(VideoWallpaperService.Companion.PREF_SCALING_MODE, currentScalingMode).apply()
-            applyCropToGifPreview()
-            applyCropToVideoPreview()
+            applyCropToPreview()
             // PlayerView applies Fit/Fill immediately; the preference also
             // tells the wallpaper engine how to crop its own output.
         }
+
+        binding.resetCropPositionButton.setOnClickListener {
+            resetCropPosition()
+        }
+    }
+
+    private fun resetCropPosition() {
+        currentCropOffsetX = CropPosition.DEFAULT_OFFSET
+        currentCropOffsetY = CropPosition.DEFAULT_OFFSET
+        persistCropOffset()
+        applyCropToPreview()
+    }
+
+    private fun persistCropOffset() {
+        prefs.edit()
+            .putFloat(VideoWallpaperService.PREF_CROP_OFFSET_X, currentCropOffsetX)
+            .putFloat(VideoWallpaperService.PREF_CROP_OFFSET_Y, currentCropOffsetY)
+            .apply()
+    }
+
+    private fun setupPreviewDrag() {
+        binding.previewDragOverlay.setOnTouchListener { view, event ->
+            val fillMode = currentScalingMode != MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT
+            val layout = currentPreviewLayout
+            val canPan = previewReady && fillMode && layout != null && layout.canPan
+            if (!canPan && !isDragging) return@setOnTouchListener false
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downTouchX = event.rawX
+                    downTouchY = event.rawY
+                    lastTouchX = event.rawX
+                    lastTouchY = event.rawY
+                    isDragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!canPan) {
+                        if (isDragging) {
+                            isDragging = false
+                            view.parent?.requestDisallowInterceptTouchEvent(false)
+                            persistCropOffset()
+                            updateCropPositionUi()
+                        }
+                        return@setOnTouchListener false
+                    }
+                    if (!isDragging) {
+                        val totalDx = event.rawX - downTouchX
+                        val totalDy = event.rawY - downTouchY
+                        val passedSlop = (layout.canPanX && abs(totalDx) > touchSlop) ||
+                            (layout.canPanY && abs(totalDy) > touchSlop)
+                        if (!passedSlop) return@setOnTouchListener true
+                        isDragging = true
+                        view.parent?.requestDisallowInterceptTouchEvent(true)
+                        lastTouchX = event.rawX
+                        lastTouchY = event.rawY
+                        updateCropPositionUi()
+                        return@setOnTouchListener true
+                    }
+                    val dx = event.rawX - lastTouchX
+                    val dy = event.rawY - lastTouchY
+                    lastTouchX = event.rawX
+                    lastTouchY = event.rawY
+                    if (layout.canPanX) {
+                        currentCropOffsetX = CropPosition.dragOffset(
+                            currentCropOffsetX, dx, layout.maxPanX
+                        )
+                    }
+                    if (layout.canPanY) {
+                        currentCropOffsetY = CropPosition.dragOffset(
+                            currentCropOffsetY, dy, layout.maxPanY
+                        )
+                    }
+                    applyPreviewTranslationOnly()
+                    updateCropPositionUi()
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val wasDragging = isDragging
+                    isDragging = false
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+                    if (wasDragging) {
+                        persistCropOffset()
+                        updateCropPositionUi()
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        view.performClick()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun updateCropPositionUi() {
+        val fillMode = currentScalingMode != MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT
+        val layout = currentPreviewLayout
+        val canPan = previewReady && fillMode && layout != null && layout.canPan
+        val centered = CropPosition.isCentered(currentCropOffsetX, currentCropOffsetY)
+
+        binding.resetCropPositionButton.visibility =
+            if (canPan && !centered) View.VISIBLE else View.INVISIBLE
+        binding.resetCropPositionButton.isEnabled = canPan && !centered
+        binding.positionHintText.visibility =
+            if (canPan && centered && !isDragging) View.VISIBLE else View.GONE
     }
 
     // --- Video rendering mode -------------------------------------------
@@ -344,38 +482,156 @@ class MainActivity : AppCompatActivity() {
         }
 
         selectedVideoUri = uri
+        currentCropOffsetX = CropPosition.DEFAULT_OFFSET
+        currentCropOffsetY = CropPosition.DEFAULT_OFFSET
+        previewMediaWidth = 0
+        previewMediaHeight = 0
         prefs.edit()
             .putBoolean(VideoWallpaperService.PREF_SOURCE_IS_GIF, false)
             .putString(VideoWallpaperService.Companion.PREF_VIDEO_URI, uri.toString())
+            .putFloat(VideoWallpaperService.PREF_CROP_OFFSET_X, currentCropOffsetX)
+            .putFloat(VideoWallpaperService.PREF_CROP_OFFSET_Y, currentCropOffsetY)
             .apply()
         showPreview(uri)
     }
 
-    // --- Video preview crop ------------------------------------------------
+    // --- Video & GIF preview crop -----------------------------------------
+
+    private fun applyCropToPreview() {
+        if (showingGif) {
+            applyCropToGifPreview()
+        } else {
+            applyCropToVideoPreview()
+        }
+    }
+
+    private fun computeCurrentPreviewLayout(): CropPosition.PreviewLayout? {
+        val viewportWidth = binding.previewFrame.width
+        val viewportHeight = binding.previewFrame.height
+        if (viewportWidth <= 0 || viewportHeight <= 0 ||
+            previewMediaWidth <= 0 || previewMediaHeight <= 0
+        ) {
+            return null
+        }
+        return CropPosition.computePreviewLayout(
+            viewportWidth = viewportWidth,
+            viewportHeight = viewportHeight,
+            mediaWidth = previewMediaWidth,
+            mediaHeight = previewMediaHeight,
+            offsetX = currentCropOffsetX,
+            offsetY = currentCropOffsetY
+        )
+    }
+
+    private fun applyPreviewTranslationOnly() {
+        val layout = computeCurrentPreviewLayout() ?: return
+        currentPreviewLayout = layout
+        val targetView: View = if (showingGif) binding.previewGif else binding.previewVideo
+        targetView.translationX = layout.translationX
+        targetView.translationY = layout.translationY
+    }
+
+    private fun setPreviewViewBounds(
+        view: View,
+        width: Int,
+        height: Int,
+        translationX: Float,
+        translationY: Float
+    ) {
+        val params = view.layoutParams as FrameLayout.LayoutParams
+        val targetGravity = Gravity.CENTER
+        if (params.width != width || params.height != height || params.gravity != targetGravity) {
+            params.width = width
+            params.height = height
+            params.gravity = targetGravity
+            view.layoutParams = params
+        }
+        view.translationX = translationX
+        view.translationY = translationY
+    }
 
     /**
      * PlayerView handles the video's dimensions, rotation and pixel aspect
-     * ratio. Resize the video within the preview card instead of repeatedly
-     * resizing/recreating the underlying Surface when the crop changes.
+     * ratio. In Fill mode with known dimensions, size the view to the exact
+     * cropped content bounds and translate it so drag positioning matches
+     * the OpenGL wallpaper renderer without recreating the Surface.
      */
     private fun applyCropToVideoPreview() {
-        binding.previewVideo.resizeMode =
-            if (currentScalingMode == MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT) {
-                AspectRatioFrameLayout.RESIZE_MODE_FIT
+        if (currentScalingMode == MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT) {
+            binding.previewVideo.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            setPreviewViewBounds(
+                binding.previewVideo,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0f,
+                0f
+            )
+            currentPreviewLayout = null
+        } else {
+            val layout = computeCurrentPreviewLayout()
+            if (layout != null) {
+                binding.previewVideo.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+                setPreviewViewBounds(
+                    binding.previewVideo,
+                    layout.contentWidth,
+                    layout.contentHeight,
+                    layout.translationX,
+                    layout.translationY
+                )
+                currentPreviewLayout = layout
             } else {
-                AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                binding.previewVideo.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                setPreviewViewBounds(
+                    binding.previewVideo,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    0f,
+                    0f
+                )
+                currentPreviewLayout = null
             }
+        }
+        updateCropPositionUi()
     }
 
     // --- GIF preview ------------------------------------------------------
 
     private fun applyCropToGifPreview() {
-        binding.previewGif.scaleType =
-            if (currentScalingMode == MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT) {
-                ImageView.ScaleType.FIT_CENTER
+        if (currentScalingMode == MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT) {
+            binding.previewGif.scaleType = ImageView.ScaleType.FIT_CENTER
+            setPreviewViewBounds(
+                binding.previewGif,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0f,
+                0f
+            )
+            currentPreviewLayout = null
+        } else {
+            val layout = computeCurrentPreviewLayout()
+            if (layout != null) {
+                binding.previewGif.scaleType = ImageView.ScaleType.FIT_XY
+                setPreviewViewBounds(
+                    binding.previewGif,
+                    layout.contentWidth,
+                    layout.contentHeight,
+                    layout.translationX,
+                    layout.translationY
+                )
+                currentPreviewLayout = layout
             } else {
-                ImageView.ScaleType.CENTER_CROP
+                binding.previewGif.scaleType = ImageView.ScaleType.CENTER_CROP
+                setPreviewViewBounds(
+                    binding.previewGif,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    0f,
+                    0f
+                )
+                currentPreviewLayout = null
             }
+        }
+        updateCropPositionUi()
     }
 
     /**
@@ -417,12 +673,18 @@ class MainActivity : AppCompatActivity() {
 
             selectedVideoUri = uri
             if (persistSelection) {
+                currentCropOffsetX = CropPosition.DEFAULT_OFFSET
+                currentCropOffsetY = CropPosition.DEFAULT_OFFSET
                 prefs.edit()
                     .putBoolean(VideoWallpaperService.PREF_SOURCE_IS_GIF, true)
                     .putString(VideoWallpaperService.Companion.PREF_VIDEO_URI, uri.toString())
+                    .putFloat(VideoWallpaperService.PREF_CROP_OFFSET_X, currentCropOffsetX)
+                    .putFloat(VideoWallpaperService.PREF_CROP_OFFSET_Y, currentCropOffsetY)
                     .apply()
             }
             showingGif = true
+            previewMediaWidth = gifPreview.width
+            previewMediaHeight = gifPreview.height
 
             releaseVideoPreview()
             binding.previewVideo.visibility = View.GONE
@@ -455,6 +717,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun showVideoPreview(uri: Uri) {
         showingGif = false
+        previewMediaWidth = 0
+        previewMediaHeight = 0
         gifPreview.stop()
         showPreviewLoading()
         binding.previewGif.visibility = View.GONE
@@ -489,6 +753,9 @@ class MainActivity : AppCompatActivity() {
                     val rotated = videoSize.unappliedRotationDegrees % 180 != 0
                     val width = if (rotated) videoSize.height else videoSize.width
                     val height = if (rotated) videoSize.width else videoSize.height
+                    previewMediaWidth = width
+                    previewMediaHeight = height
+                    applyCropToVideoPreview()
                     prefs.edit()
                         .putString(VideoWallpaperService.PREF_SOURCE_ASPECT_URI, uri.toString())
                         .putInt(VideoWallpaperService.PREF_SOURCE_ASPECT_WIDTH, width)
@@ -543,11 +810,19 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        if (isDragging) {
+            isDragging = false
+            persistCropOffset()
+        }
         gifPreview.pause()
         previewPlayer?.playWhenReady = false
     }
 
     override fun onDestroy() {
+        if (isDragging) {
+            isDragging = false
+            persistCropOffset()
+        }
         gifPreview.release()
         releaseVideoPreview()
         speedDebounceHandler.removeCallbacks(speedDebounceRunnable)

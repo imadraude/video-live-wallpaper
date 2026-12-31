@@ -221,6 +221,7 @@ class VideoWallpaperService : WallpaperService() {
                 if (started) {
                     renderer = r
                     applyScalingModePref()
+                    applyCropOffsetPref()
                     // Draw exactly when a new frame arrives, rather than
                     // polling on a fixed timer. The listener itself may
                     // fire on an arbitrary thread (per SurfaceTexture's
@@ -648,6 +649,15 @@ class VideoWallpaperService : WallpaperService() {
                         mediaPlayer?.let { applyNativeScaling(it) }
                     }
                 }
+                PREF_CROP_OFFSET_X, PREF_CROP_OFFSET_Y -> {
+                    if (renderHandler != null) {
+                        renderHandler?.post {
+                            applyCropOffsetPref()
+                            if (gifPlayer != null) drawFrameRunnable.run()
+                            else startDrawLoopIfVisible()
+                        }
+                    }
+                }
                 PREF_VIDEO_URI, PREF_RENDER_MODE, PREF_PLAYBACK_ENGINE -> {
                     if (key == PREF_VIDEO_URI) forceAspectSafeGl = false
                     // A direct Surface and an OpenGL input Surface are different
@@ -931,6 +941,15 @@ class VideoWallpaperService : WallpaperService() {
             r.setScalingMode(mode)
         }
 
+        private fun applyCropOffsetPref() {
+            val r = renderer ?: return
+            val offsetX = prefs?.getFloat(PREF_CROP_OFFSET_X, CropPosition.DEFAULT_OFFSET)
+                ?: CropPosition.DEFAULT_OFFSET
+            val offsetY = prefs?.getFloat(PREF_CROP_OFFSET_Y, CropPosition.DEFAULT_OFFSET)
+                ?: CropPosition.DEFAULT_OFFSET
+            r.setCropOffset(offsetX, offsetY)
+        }
+
         /**
          * Posts a single redraw if we're visible. Normal frame updates are
          * driven by VideoFrameRenderer's onFrameAvailableListener now, not
@@ -998,6 +1017,8 @@ class VideoWallpaperService : WallpaperService() {
         const val PREF_VIDEO_URI = "selected_video_uri"
         const val PREF_PLAYBACK_SPEED = "playback_speed"
         const val PREF_SCALING_MODE = "scaling_mode"
+        const val PREF_CROP_OFFSET_X = "crop_offset_x"
+        const val PREF_CROP_OFFSET_Y = "crop_offset_y"
         const val PREF_RENDER_MODE = "render_mode"
         const val PREF_SOURCE_IS_GIF = "source_is_gif"
         const val PREF_SOURCE_ASPECT_URI = "source_aspect_uri"

@@ -32,6 +32,11 @@ class GifPreview(private val imageView: ImageView) {
     private var speed = 1.0f
     private var released = false
 
+    var width: Int = 0
+        private set
+    var height: Int = 0
+        private set
+
     /**
      * Loads and parses [uri] in the background. [onResult] runs on the main
      * thread with true once the GIF is ready (not yet started — call
@@ -59,6 +64,8 @@ class GifPreview(private val imageView: ImageView) {
                 }
                 player?.release()
                 activeSession = session
+                width = session.decoder.width
+                height = session.decoder.height
                 player = GifPlayer(workHandler, session.decoder) { session.onFrame(it) }
                     .also { it.setSpeed(speed) }
                 onResult(true)
@@ -85,6 +92,8 @@ class GifPreview(private val imageView: ImageView) {
         player?.release()
         player = null
         activeSession = null
+        width = 0
+        height = 0
     }
 
     /** Stops everything and shuts the background thread down. Not reusable afterwards. */

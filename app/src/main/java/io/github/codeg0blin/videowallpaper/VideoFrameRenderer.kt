@@ -93,11 +93,15 @@ class VideoFrameRenderer {
     enum class ScalingMode { FILL, FIT }
 
     private var scalingMode: ScalingMode = ScalingMode.FILL
+    @Volatile private var cropOffsetX: Float = CropPosition.DEFAULT_OFFSET
+    @Volatile private var cropOffsetY: Float = CropPosition.DEFAULT_OFFSET
     private var lastVideoWidth: Int = 0
     private var lastVideoHeight: Int = 0
     private var lastViewportWidth: Int = 0
     private var lastViewportHeight: Int = 0
     private var lastScalingMode: ScalingMode? = null
+    private var lastCropOffsetX: Float = -1f
+    private var lastCropOffsetY: Float = -1f
 
     // Set when a new frame has arrived and not yet been drawn. Chunk 2 only
     // logs on this; drawing happens in a later chunk. Volatile because
@@ -264,6 +268,16 @@ class VideoFrameRenderer {
     }
 
     /**
+     * Sets normalized crop position in [0f, 1f] for Fill mode. Safe to call
+     * from any thread; takes effect on the next draw call without recreating
+     * the decoder or EGL context.
+     */
+    fun setCropOffset(offsetX: Float, offsetY: Float) {
+        cropOffsetX = CropPosition.clampOffset(offsetX)
+        cropOffsetY = CropPosition.clampOffset(offsetY)
+    }
+
+    /**
      * Draws the current video frame, cropped or letterboxed per the current
      * scaling mode, and presents it. [videoWidth]/[videoHeight] should come
      * from MediaPlayer.getVideoWidth()/getVideoHeight() once available;
@@ -295,16 +309,21 @@ class VideoFrameRenderer {
         val quarterTurn = VideoOrientation.hasQuarterTurn(texMatrix)
         val displayWidth = if (quarterTurn) videoHeight else videoWidth
         val displayHeight = if (quarterTurn) videoWidth else videoHeight
+        val offsetX = cropOffsetX
+        val offsetY = cropOffsetY
         if (displayWidth != lastVideoWidth || displayHeight != lastVideoHeight ||
             viewportWidth != lastViewportWidth || viewportHeight != lastViewportHeight ||
-            scalingMode != lastScalingMode
+            scalingMode != lastScalingMode ||
+            offsetX != lastCropOffsetX || offsetY != lastCropOffsetY
         ) {
-            updateGeometry(viewportWidth, viewportHeight, displayWidth, displayHeight)
+            updateGeometry(viewportWidth, viewportHeight, displayWidth, displayHeight, offsetX, offsetY)
             lastVideoWidth = displayWidth
             lastVideoHeight = displayHeight
             lastViewportWidth = viewportWidth
             lastViewportHeight = viewportHeight
             lastScalingMode = scalingMode
+            lastCropOffsetX = offsetX
+            lastCropOffsetY = offsetY
         }
 
         GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
@@ -357,7 +376,14 @@ class VideoFrameRenderer {
      * texture-coordinate rect so only a matching-aspect-ratio slice of the
      * video is read, cropping the overflow.
      */
-    private fun updateGeometry(viewportWidth: Int, viewportHeight: Int, videoWidth: Int, videoHeight: Int) {
+    private fun updateGeometry(
+        viewportWidth: Int,
+        viewportHeight: Int,
+        videoWidth: Int,
+        videoHeight: Int,
+        offsetX: Float,
+        offsetY: Float
+    ) {
         // Guard against dividing by zero before the video's real size is
         // known yet (e.g. very first frame before onPrepared/getVideoWidth
         // has anything meaningful) — fall back to an unscaled full quad.
@@ -384,25 +410,11 @@ class VideoFrameRenderer {
                 setQuad(-posX, -posY, posX, posY, 0f, 1f, 1f, 0f)
             }
             ScalingMode.FILL -> {
-                // Full-screen position, cropped texture coords.
-                var u0 = 0f
-                var u1 = 1f
-                var v0 = 0f
-                var v1 = 1f
-                if (videoAspect > viewportAspect) {
-                    // Video relatively wider than viewport -> crop left/right.
-                    val visibleFraction = viewportAspect / videoAspect
-                    val margin = (1f - visibleFraction) / 2f
-                    u0 = margin
-                    u1 = 1f - margin
-                } else {
-                    // Video relatively taller than viewport -> crop top/bottom.
-                    val visibleFraction = videoAspect / viewportAspect
-                    val margin = (1f - visibleFraction) / 2f
-                    v0 = margin
-                    v1 = 1f - margin
-                }
-                setQuad(-1f, -1f, 1f, 1f, u0, v1, u1, v0)
+                // Full-screen position, cropped texture coords positioned by offset.
+                val rect = CropPosition.computeFillTextureRect(
+                    viewportWidth, viewportHeight, videoWidth, videoHeight, offsetX, offsetY
+                )
+                setQuad(-1f, -1f, 1f, 1f, rect.u0, rect.v1, rect.u1, rect.v0)
             }
         }
     }
@@ -587,16 +599,21 @@ class VideoFrameRenderer {
 
         val gifW = gifTextureWidth
         val gifH = gifTextureHeight
+        val offsetX = cropOffsetX
+        val offsetY = cropOffsetY
         if (gifW != lastVideoWidth || gifH != lastVideoHeight ||
             viewportWidth != lastViewportWidth || viewportHeight != lastViewportHeight ||
-            scalingMode != lastScalingMode
+            scalingMode != lastScalingMode ||
+            offsetX != lastCropOffsetX || offsetY != lastCropOffsetY
         ) {
-            updateGeometry(viewportWidth, viewportHeight, gifW, gifH)
+            updateGeometry(viewportWidth, viewportHeight, gifW, gifH, offsetX, offsetY)
             lastVideoWidth = gifW
             lastVideoHeight = gifH
             lastViewportWidth = viewportWidth
             lastViewportHeight = viewportHeight
             lastScalingMode = scalingMode
+            lastCropOffsetX = offsetX
+            lastCropOffsetY = offsetY
         }
 
         GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
