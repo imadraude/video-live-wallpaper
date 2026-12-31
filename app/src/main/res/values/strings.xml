@@ -17,7 +17,7 @@
     <string name="crop_label">Crop mode</string>
     <string name="crop_fill">Fill</string>
     <string name="crop_fit">Fit</string>
-    <string name="crop_position_hint">Drag preview to reposition</string>
+    <string name="crop_position_hint">Drag to reposition • Double-tap to center</string>
     <string name="crop_reset_position">Reset center</string>
     <string name="render_mode_label">Wallpaper rendering mode</string>
     <string name="render_mode_efficient">Efficient</string>

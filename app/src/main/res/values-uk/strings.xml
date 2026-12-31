@@ -17,7 +17,7 @@
     <string name="crop_label">Масштабування</string>
     <string name="crop_fill">Заповнити</string>
     <string name="crop_fit">Умістити</string>
-    <string name="crop_position_hint">Перетягніть кадр для позиціювання</string>
+    <string name="crop_position_hint">Перетягніть кадр • 2 тапи — по центру</string>
     <string name="crop_reset_position">По центру</string>
     <string name="render_mode_label">Режим відтворення шпалер</string>
     <string name="render_mode_efficient">Ефективний</string>

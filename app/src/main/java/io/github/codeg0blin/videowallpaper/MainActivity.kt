@@ -10,6 +10,7 @@ import android.content.SharedPreferences
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -70,6 +71,7 @@ class MainActivity : AppCompatActivity() {
     private var currentPreviewLayout: CropPosition.PreviewLayout? = null
     private var previewReady = false
     private var isDragging = false
+    private var ignoreGestureUntilUp = false
     private var downTouchX = 0f
     private var downTouchY = 0f
     private var lastTouchX = 0f
@@ -428,11 +430,48 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupPreviewDrag() {
+        val doubleTapDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
+
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    val fillMode = currentScalingMode != MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT
+                    val layout = currentPreviewLayout
+                    val canPan = previewReady && fillMode && layout != null && layout.canPan
+                    if (canPan && !CropPosition.isCentered(currentCropOffsetX, currentCropOffsetY)) {
+                        ignoreGestureUntilUp = true
+                        isDragging = false
+                        resetCropPosition()
+                        return true
+                    }
+                    return false
+                }
+            }
+        )
+
         binding.previewDragOverlay.setOnTouchListener { view, event ->
             val fillMode = currentScalingMode != MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT
             val layout = currentPreviewLayout
             val canPan = previewReady && fillMode && layout != null && layout.canPan
-            if (!canPan && !isDragging) return@setOnTouchListener false
+            if (!canPan && !isDragging && !ignoreGestureUntilUp) return@setOnTouchListener false
+
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                ignoreGestureUntilUp = false
+            }
+            if (canPan) {
+                doubleTapDetector.onTouchEvent(event)
+            }
+            if (ignoreGestureUntilUp) {
+                if (event.actionMasked == MotionEvent.ACTION_UP ||
+                    event.actionMasked == MotionEvent.ACTION_CANCEL
+                ) {
+                    ignoreGestureUntilUp = false
+                    isDragging = false
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+                }
+                return@setOnTouchListener true
+            }
 
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -919,12 +958,14 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         isDragging = false
+        ignoreGestureUntilUp = false
         gifPreview.pause()
         previewPlayer?.playWhenReady = false
     }
 
     override fun onDestroy() {
         isDragging = false
+        ignoreGestureUntilUp = false
         gifPreview.release()
         releaseVideoPreview()
         super.onDestroy()
